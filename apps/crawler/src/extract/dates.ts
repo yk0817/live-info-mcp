@@ -28,8 +28,11 @@ export function inferYear(month: number, day: number, prev: YearMonth | null, no
   return best ?? ty
 }
 
-// YYYY / MM の置換。now の JST の年月。
-export function fillUrlTemplate(template: string, now: Date): string {
-  const [year, month] = jstDateOf(now).split('-') as [string, string, string]
-  return template.replaceAll('{YYYY}', year).replaceAll('{MM}', month).replaceAll('{M}', String(Number(month)))
+// YYYY / MM の置換。now の JST の年月から monthOffset か月ずらした月（1 なら翌月）。
+export function fillUrlTemplate(template: string, now: Date, monthOffset = 0): string {
+  const [y, m] = jstDateOf(now).split('-').map(Number) as [number, number, number]
+  const index = y * 12 + (m - 1) + monthOffset
+  const year = String(Math.floor(index / 12))
+  const month = (index % 12) + 1
+  return template.replaceAll('{YYYY}', year).replaceAll('{MM}', pad2(month)).replaceAll('{M}', String(month))
 }

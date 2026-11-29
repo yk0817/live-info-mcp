@@ -95,6 +95,13 @@ describe('Contract: url_template は now の JST 年月で埋める', () => {
   it('年末は年も繰り上がり、月は 2 桁（{M} は 0 埋めなし）', () => {
     expect(fillUrlTemplate(template, new Date('2026-12-31T15:00:00Z'))).toBe('https://example.com/2027/index_2027-01.html?m=1')
   })
+
+  // Contract: monthOffset=1 は JST の翌月。12 月の翌月は翌年 1 月
+  it('monthOffset で翌月を埋め、12 月からは年を繰り上げる', () => {
+    expect(fillUrlTemplate(template, new Date('2026-11-21T03:00:00Z'), 1)).toBe('https://example.com/2026/index_2026-12.html?m=12')
+    expect(fillUrlTemplate(template, new Date('2026-12-10T03:00:00Z'), 1)).toBe('https://example.com/2027/index_2027-01.html?m=1')
+    expect(fillUrlTemplate(template, new Date('2026-11-30T15:00:00Z'), 1)).toBe('https://example.com/2027/index_2027-01.html?m=1')
+  })
 })
 
 describe('Contract: 時刻は parseShowTime の範囲（0:00〜28:59）で受け入れる', () => {

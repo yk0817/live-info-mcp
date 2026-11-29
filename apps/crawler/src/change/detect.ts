@@ -7,7 +7,8 @@ export async function contentHash(text: string): Promise<string> {
 
 export interface DetectInput {
   previousHash: string | null
-  html: string
+  // 複数ページの source はページごとの本文。ページごとに正規化してからつなぐ（つないだ HTML を 1 文書として読むと 2 枚目の body が落ちる）
+  html: string | readonly string[]
   ignoreSelectors?: readonly string[]
 }
 
@@ -19,7 +20,8 @@ export interface DetectResult {
 
 // 初回（previousHash なし）は changed: true。同じ本文なら抽出に進まない。
 export async function detectChange(input: DetectInput): Promise<DetectResult> {
-  const normalized = normalizeBody(input.html, { ignoreSelectors: input.ignoreSelectors ?? [] })
+  const pages = typeof input.html === 'string' ? [input.html] : input.html
+  const normalized = pages.map((html) => normalizeBody(html, { ignoreSelectors: input.ignoreSelectors ?? [] })).join('\n')
   const hash = await contentHash(normalized)
   return { changed: input.previousHash === null || input.previousHash !== hash, hash, normalized }
 }

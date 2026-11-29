@@ -1,4 +1,4 @@
-import { jstDateOf } from '@live-info/schema'
+import { jstDateOf, type ExtractedEvent } from '@live-info/schema'
 import { detectChange, saveRawHtml, type RawBucket } from '../change'
 import { extractEvents, fillUrlTemplate, venueExtractConfigSchema, type ExtractionResult, type VenueExtractConfig } from '../extract'
 import { backoffSec, conditionalFetch, type FetchDeps } from '../fetch'
@@ -18,6 +18,8 @@ export interface RunDeps {
 }
 
 export interface RunSummary extends StoreSummary {
+  // 取れたページ数（月別ページの会場は当月と翌月で最大 2）
+  pages: number
   extracted: number
   skipped_past: number
   skipped_invalid: number
@@ -98,8 +100,8 @@ function extractionFlags(extraction: ExtractionResult): boolean[] {
 
 // ページの件数が前回より大きく減ったら異常として扱う（T12 の安全網の簡易版）。
 // 比べる相手は「この source が観測した公演のうち、今回のページの最初の日以降」。過去日を捨てても分母が痩せない。
-async function guardCount(db: D1Database, sourceId: string, extracted: ExtractionResult, today: string): Promise<'count_drop' | 'no_events' | null> {
-  const dates = extracted.events.map((e) => e.date).sort()
+async function guardCount(db: D1Database, sourceId: string, events: readonly ExtractedEvent[], today: string): Promise<'count_drop' | 'no_events' | null> {
+  const dates = events.map((e) => e.date).sort()
   const from = dates[0] ?? today
   const row = await db
     .prepare(
@@ -109,8 +111,22 @@ async function guardCount(db: D1Database, sourceId: string, extracted: Extractio
     .bind(sourceId, from)
     .first<{ n: number }>()
   const previous = row?.n ?? 0
-  if (extracted.events.length === 0) return previous > 0 ? 'count_drop' : 'no_events'
-  return previous > 0 && extracted.events.length < previous * COUNT_DROP_RATIO ? 'count_drop' : null
+  if (events.length === 0) return previous > 0 ? 'count_drop' : 'no_events'
+  return previous > 0 && events.length < previous * COUNT_DROP_RATIO ? 'count_drop' : null
+}
+
+interface Page {
+  url: string
+  body: string
+  bytes: number
+}
+
+// 月別ページの会場は、当月だけだと月末に先の公演が見えなくなるので翌月も取る。
+// テンプレートに月が無く両月が同じ URL になるときは 1 ページだけ。
+function pageUrls(config: VenueExtractConfig, sourceUrl: string, now: Date): string[] {
+  if (!config.url_template) return [sourceUrl]
+  const urls = [fillUrlTemplate(config.url_template, now), fillUrlTemplate(config.url_template, now, 1)]
+  return [...new Set(urls)]
 }
 
 async function run(deps: RunDeps, sourceId: string, attempt: number, startedAt: Date): Promise<RunResult> {
@@ -137,9 +153,23 @@ async function run(deps: RunDeps, sourceId: string, attempt: number, startedAt: 
     return done('invalid_config', 'invalid_config')
   }
 
-  const url = config.url_template ? fillUrlTemplate(config.url_template, startedAt) : row.url
+  const urls = pageUrls(config, row.url, startedAt)
+  const url = urls[0] ?? row.url
+  const multiPage = urls.length > 1
   const venueId = venueIdOf(sourceId)
-  const fetched = await conditionalFetch(deps.fetch, { url, etag: row.etag, lastModified: row.last_modified, attempt })
+  // 複数ページの source は 1 ページの 304 では全体の変化を判断できないので、条件付きにしない
+  const fetched = await conditionalFetch(deps.fetch, {
+    url,
+    etag: multiPage ? null : row.etag,
+    lastModified: multiPage ? null : row.last_modified,
+    attempt
+  })
+  const retryOrExhausted = async (reason: string, afterSec: number): Promise<RunResult> => {
+    const exhausted = attempt >= MAX_ATTEMPTS
+    const error = `${exhausted ? 'retry_exhausted' : 'retry'}:${reason}`
+    await recordOnly({ httpStatus: null, bytes: null, changed: null, error })
+    return exhausted ? done('error', error) : { kind: 'retry', afterSec, reason }
+  }
 
   switch (fetched.kind) {
     case 'not_modified':
@@ -160,12 +190,8 @@ async function run(deps: RunDeps, sourceId: string, attempt: number, startedAt: 
       return done('blocked', error)
     }
 
-    case 'retry': {
-      const exhausted = attempt >= MAX_ATTEMPTS
-      const error = `${exhausted ? 'retry_exhausted' : 'retry'}:${fetched.reason}`
-      await recordOnly({ httpStatus: null, bytes: null, changed: null, error })
-      return exhausted ? done('error', error) : { kind: 'retry', afterSec: fetched.afterSec, reason: fetched.reason }
-    }
+    case 'retry':
+      return retryOrExhausted(fetched.reason, fetched.afterSec)
 
     case 'error':
       await db.batch([
@@ -178,8 +204,17 @@ async function run(deps: RunDeps, sourceId: string, attempt: number, startedAt: 
       break
   }
 
-  const detected = await detectChange({ previousHash: row.content_hash, html: fetched.body })
-  const base = { httpStatus: fetched.httpStatus, bytes: fetched.bytes }
+  const pages: Page[] = [{ url, body: fetched.body, bytes: fetched.bytes }]
+  for (const extraUrl of urls.slice(1)) {
+    const extra = await conditionalFetch(deps.fetch, { url: extraUrl, etag: null, lastModified: null, attempt })
+    if (extra.kind === 'retry') return retryOrExhausted(`next_page:${extra.reason}`, extra.afterSec)
+    // 翌月のページが未公開（404 など）・robots で禁止のときは、当月だけで進める
+    if (extra.kind === 'ok') pages.push({ url: extraUrl, body: extra.body, bytes: extra.bytes })
+  }
+  const body = pages.map((p) => p.body).join('\n')
+
+  const detected = await detectChange({ previousHash: row.content_hash, html: pages.map((p) => p.body) })
+  const base = { httpStatus: fetched.httpStatus, bytes: pages.reduce((sum, p) => sum + p.bytes, 0) }
   const updateSource = (hash: string | null): D1PreparedStatement =>
     db
       .prepare('UPDATE sources SET etag = ?, last_modified = ?, content_hash = COALESCE(?, content_hash), last_status = ? WHERE id = ?')
@@ -190,11 +225,12 @@ async function run(deps: RunDeps, sourceId: string, attempt: number, startedAt: 
     return done('unchanged')
   }
 
-  const rawKey = await saveRawHtml(deps.bucket, { sourceId, fetchedAt: startedAt, hash: detected.hash, html: fetched.body })
-  const extraction = extractEvents(fetched.body, config, { now: startedAt, sourceUrl: url, venueId })
+  const rawKey = await saveRawHtml(deps.bucket, { sourceId, fetchedAt: startedAt, hash: detected.hash, html: body })
+  const extractions = pages.map((p) => extractEvents(p.body, config, { now: startedAt, sourceUrl: p.url, venueId }))
+  const events = extractions.flatMap((x) => x.events)
 
   // 異常のときは etag・content_hash を更新しない。更新すると次回が 304 や「変化なし」になり、異常が埋もれる
-  const guard = await guardCount(db, sourceId, extraction, today)
+  const guard = await guardCount(db, sourceId, events, today)
   if (guard !== null) {
     await db.batch([
       db.prepare('UPDATE sources SET last_status = ? WHERE id = ?').bind(fetched.httpStatus, sourceId),
@@ -203,12 +239,13 @@ async function run(deps: RunDeps, sourceId: string, attempt: number, startedAt: 
     return done(guard, guard)
   }
 
-  const screened = screenEvents(extraction.events, { now: startedAt, venueId }, extractionFlags(extraction))
+  const screened = screenEvents(events, { now: startedAt, venueId }, extractions.flatMap(extractionFlags))
   const stored = await storeEvents({ db, venueId, sourceId, rawKey, now: startedAt, events: screened.accepted })
   await db.batch([updateSource(detected.hash), insertRun(db, sourceId, at, { ...base, changed: 1, error: null })])
   return done('stored', null, {
     ...stored,
-    extracted: extraction.events.length,
+    pages: pages.length,
+    extracted: events.length,
     skipped_past: screened.skippedPast,
     skipped_invalid: screened.skippedInvalid
   })

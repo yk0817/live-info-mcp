@@ -231,3 +231,62 @@ describe('Contract: 件数の急減は何も壊さない（T12 の簡易版）',
     expect(await rows(h.db, 'SELECT content_hash FROM sources WHERE id = ?', sourceIdOf(SHELTER))).toEqual([{ content_hash: null }])
   })
 })
+
+describe('Contract: 月別ページの会場は翌月のページも取る（YK-51）', () => {
+  // SHELTER の当月フィクスチャの日付を 12 月にずらした翌月ページ（9 件すべて今日以降）
+  const decemberShelter = (): string =>
+    fixtureHtml(SHELTER).replaceAll('<div class="month">11</div>', '<div class="month">12</div>')
+
+  // Contract: 当月と翌月の公演を 1 回の実行でまとめて保存し、生 HTML も両方を残す
+  it('翌月のページがあれば、当月の公演に翌月の公演を足して保存する', async () => {
+    const h = await harness()
+    h.web.nextPages.set(SHELTER, decemberShelter())
+    const result = await runSource(h.deps, sourceIdOf(SHELTER))
+    expect(result.kind === 'done' && result.summary).toMatchObject({ pages: 2, extracted: 18, skipped_past: 4, inserted: 14 })
+    expect(await count(h, "SELECT COUNT(*) n FROM events WHERE venue_id = ? AND date >= '2026-12-01'", SHELTER)).toBe(9)
+    expect(h.web.requests.filter((u) => !u.endsWith('/robots.txt'))).toEqual([
+      'https://www.loft-prj.co.jp/schedule/shelter/schedule?scheduleyear=2026&schedulemonth=11',
+      'https://www.loft-prj.co.jp/schedule/shelter/schedule?scheduleyear=2026&schedulemonth=12'
+    ])
+    expect([...h.r2.objects.values()][0]).toBe(`${fixtureHtml(SHELTER)}\n${decemberShelter()}`)
+  })
+
+  // Contract: 翌月が未公開（404）でも当月の分は保存する
+  it('翌月のページが 404 なら当月だけで保存する', async () => {
+    const h = await harness()
+    const result = await runSource(h.deps, sourceIdOf(SHELTER))
+    expect(result).toMatchObject({ kind: 'done', status: 'stored', error: null })
+    expect(result.kind === 'done' && result.summary).toMatchObject({ pages: 1, inserted: 5 })
+  })
+
+  // Contract: 翌月だけ変わっても変化として拾う（月別ページの会場は 304 を使わない）
+  it('当月が同じでも翌月が変われば変化ありとして保存する', async () => {
+    const h = await harness()
+    await runSource(h.deps, sourceIdOf(SHELTER))
+    h.web.nextPages.set(SHELTER, decemberShelter())
+    h.clock.now = new Date('2026-11-21T04:00:00Z')
+    expect(await runSource(h.deps, sourceIdOf(SHELTER))).toMatchObject({ kind: 'done', status: 'stored' })
+    expect(await count(h, 'SELECT COUNT(*) n FROM events WHERE venue_id = ?', SHELTER)).toBe(14)
+  })
+
+  // Contract: 翌月のページの一時的な失敗（5xx）は全体を再試行に回す。当月だけで保存して翌月が消えたように見せない
+  it('翌月のページが 503 なら retry を返し、何も保存しない', async () => {
+    const h = await harness()
+    const original = h.web.fetch
+    h.web.fetch = async (input, init) => {
+      const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      return href.includes('schedulemonth=12') ? new Response('', { status: 503 }) : original(input, init)
+    }
+    expect(await runSource(h.deps, sourceIdOf(SHELTER))).toMatchObject({ kind: 'retry', reason: 'next_page:server_error' })
+    expect(await count(h, 'SELECT COUNT(*) n FROM events')).toBe(0)
+    expect(await rows(h.db, 'SELECT error FROM crawl_runs')).toEqual([{ error: 'retry:next_page:server_error' }])
+  })
+
+  // Contract: url_template の無い会場（WOMB）は 1 ページだけ取る
+  it('url_template の無い会場は 1 ページだけ', async () => {
+    const h = await harness()
+    const result = await runSource(h.deps, sourceIdOf('venue-shibuya-womb'))
+    expect(result.kind === 'done' && result.summary).toMatchObject({ pages: 1 })
+    expect(h.web.requests.filter((u) => !u.endsWith('/robots.txt'))).toHaveLength(1)
+  })
+})

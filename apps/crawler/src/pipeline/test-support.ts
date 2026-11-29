@@ -49,8 +49,13 @@ function venueOf(url: URL): VenueId | null {
   return null
 }
 
+// NOW の翌月（2026-12）の月別 URL か。SHELTER・LOFT は schedulemonth=12、duo・UNIT は 2026-12
+const isNextMonth = (url: URL): boolean => url.searchParams.get('schedulemonth') === '12' || url.pathname.includes('2026-12')
+
 export interface FakeWeb {
   pages: Map<VenueId, string>
+  // 翌月のページ。無い会場は 404（未公開）を返す
+  nextPages: Map<VenueId, string>
   // 会場ごとに本文の代わりに返す応答（304・429・500 など）
   overrides: Map<VenueId, () => Response>
   robots: string | null
@@ -61,6 +66,7 @@ export interface FakeWeb {
 export function fakeWeb(): FakeWeb {
   const web: FakeWeb = {
     pages: new Map(VENUE_IDS.map((v) => [v, fixtureHtml(v)])),
+    nextPages: new Map(),
     overrides: new Map(),
     robots: null,
     requests: [],
@@ -74,7 +80,9 @@ export function fakeWeb(): FakeWeb {
       if (venue === null) return new Response('not found', { status: 404 })
       const override = web.overrides.get(venue)
       if (override) return override()
-      return new Response(web.pages.get(venue) ?? '', { status: 200, headers: { 'content-type': 'text/html', etag: `"${venue}"` } })
+      const page = isNextMonth(url) ? web.nextPages.get(venue) : web.pages.get(venue)
+      if (page === undefined) return new Response('not found', { status: 404 })
+      return new Response(page, { status: 200, headers: { 'content-type': 'text/html', etag: `"${venue}"` } })
     }
   }
   return web

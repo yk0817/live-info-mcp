@@ -57,6 +57,7 @@ flowchart TD
 ```
 
 - source id は `src_<venue_id>`。URL は設定に `url_template` があれば `now`（JST）で埋め、無ければ `sources.url`
+- `url_template` のある会場は当月と翌月の 2 ページを取り、まとめて抽出する（月末に先の公演が見えなくなるのを防ぐ。YK-51）。翌月が 404 や robots 禁止なら当月だけで進め、5xx・429 なら全体を再試行に回す。2 ページの source は条件付き GET（ETag）を使わず、ページごとに正規化した本文のハッシュで変化を見る
 - 検証の issue があった公演（出演者なし・時刻拒否など）は保存して `needs_review = 1`。実在しない日付だけ捨てる。過去日は黙って捨てる（`skipped_past`）
 - 同一判定（`src/store/plan.ts`）は requirements 設計判断 1 の規則に、同じ id（venue・date・start・title）なら同一、を足したもの。1 回の実行で既存の 1 公演に当たれるのは 1 件まで。同じ実行で入れた同日の兄弟カードは「既存」に数えず flag しない
 - `needs_review` は一度立てたら更新では下ろさない。変化なしの回は `updated_at` を動かさず `last_verified_at` だけ進める

@@ -1,8 +1,8 @@
-# デプロイ手順書（Cloudflare Free プラン）
+# デプロイ手順書（Cloudflare）
 
 ## 概要
 
-crawler と MCP の 2 つの Worker を、1 つの D1 を共有する形で Cloudflare に載せる。Free プランの範囲で動かす（100 会場・毎日 1 回でも、上限の 10 分の 1 以下の見込み）。**課金が始まる設定（Workers Paid・Workers AI の前払いクレジット）は有効にしない。**
+crawler と MCP の 2 つの Worker を、1 つの D1 を共有する形で Cloudflare に載せる。アカウントは Workers Paid（月 5 ドル〜）。本番はこのプランで動いている（Free で始める場合は下の「CPU 時間が足りないとき」を参照）。**Workers AI の前払いクレジットなど、追加の課金設定は有効にしない（Ken が判断する）。**
 
 ```mermaid
 flowchart TD
@@ -21,9 +21,9 @@ flowchart TD
 
 ## 前提
 
-- Node 22 以上、`npm ci` 済み。Cloudflare アカウント（Free）と `npx wrangler login`（ブラウザで承認。Ken が行う）
+- Node 22 以上、`npm ci` 済み。Cloudflare アカウントと `npx wrangler login`（ブラウザで承認。Ken が行う）
 - 以下は特記がなければリポジトリ直下で実行する。D1 の id は秘密ではないが、リポジトリには置かない方針なので、本番用の設定ファイルを別に作る（手順 2）
-- R2 の有効化のときにクレジットカードの登録を求められることがある。求められたら、Ken が判断する（Free 枠の範囲なら請求はない）
+- R2 の有効化のときにクレジットカードの登録を求められることがある。求められたら、Ken が判断する（無料枠の範囲なら R2 の請求はない）
 
 ## 1. リソースを作る
 
@@ -34,7 +34,7 @@ npx wrangler queues create live-info-crawl --message-retention-period-secs 86400
 ```
 
 - D1 の出力にある `database_id`（UUID）だけを控える。出力の設定例の `binding`（`live_info` など）はコピーしない。コード側は `DB` で参照している
-- Queue の保持期間は Free では 60〜86400 秒。既定の 24 時間でよいので、上の指定は省いてもよい
+- Queue の保持期間は Free では 60〜86400 秒（Paid では最大 14 日）。既定の 24 時間でよいので、上の指定は省いてもよい
 - 生 HTML を 30 日で消すルール（要件）を設定する。反映は `list` で確かめる
 
 ```sh
@@ -82,7 +82,7 @@ done
 cd ../..
 ```
 
-確かめる（5 会場・5 取得元・設定ありが 5 件）。
+確かめる（会場数・取得元数・設定ありの数が、シードした会場数と一致すること。2026-11 時点は 15 会場）。
 
 ```sh
 npx wrangler d1 execute live-info --remote -c apps/crawler/wrangler.prod.jsonc \
@@ -108,13 +108,13 @@ npx wrangler deploy -c apps/mcp/wrangler.prod.jsonc
 ```
 
 - 初回は `workers.dev` のサブドメインの登録を聞かれる。URL（`live-info-mcp.<サブドメイン>.workers.dev`）に残るので、決めてよい名前にする
-- **crawler をデプロイした時点で毎時 0 分の cron が有効になり、次の 0 分に 5 会場の取得が始まる。** 連絡先 URL を入れてからデプロイすること
+- **crawler をデプロイした時点で毎時 0 分の cron が有効になり、次の 0 分に取得が始まる。** 連絡先 URL を入れてからデプロイすること
 - 連絡先 URL がまだ決まっていないときは、`apps/crawler/wrangler.prod.jsonc` の `triggers` を `{ "crons": [] }` にしてデプロイする（Worker と Queue だけ用意し、取得は始めない）。決まったら `vars` を足し、`crons` を `["0 * * * *"]` に戻して再デプロイする（2026-11-25 の初回デプロイはこの形）
 - 止めたいときは「止める・戻す」を参照
 
 ## 6. 動作確認
 
-次の 0 分のあと、5 会場ぶん（5 秒間隔なので 2 分ほど）待ってから見る。
+次の 0 分のあと、会場ぶん（同じドメインは 5 秒間隔。月別ページの会場は当月と翌月の 2 ページを取る）待ってから見る。
 
 ```sh
 npx wrangler d1 execute live-info --remote -c apps/crawler/wrangler.prod.jsonc \
@@ -123,7 +123,7 @@ npx wrangler d1 execute live-info --remote -c apps/crawler/wrangler.prod.jsonc \
   --command "SELECT venue_id, COUNT(*) AS events, SUM(needs_review) AS review FROM events GROUP BY venue_id"
 ```
 
-期待値は、5 件とも `http_status = 200`・`error` が空、公演数がローカルの実サイト実行（SHELTER 13・LOFT 10・duo 11・WOMB 10・UNIT 8 前後、日付により増減）に近いこと。リアルタイムで見るなら `npx wrangler tail live-info-crawler`。
+期待値は、全会場が `http_status = 200`・`error` が空であること（403 などで取れない会場は YK-52 のように個別に扱う）。公演数は会場と日付で増減する。リアルタイムで見るなら `npx wrangler tail live-info-crawler`。
 
 MCP の疎通（トークンを画面に出さない）。
 
@@ -144,10 +144,10 @@ claude mcp add --transport http live-info "$URL" --header "Authorization: Bearer
 
 ## CPU 時間が足りないとき
 
-Free の Workers は 1 回の呼び出しの CPU 時間が 10 ms。100〜150 KB の HTML の解析で超えるかどうかは、デプロイして初めて分かる（ローカルでは測れない）。
+**Workers Paid なら 1 回の呼び出しの CPU 時間は 30 秒（既定）なので、この節は関係しない。** 本番の実測は 168 ms が最大で、打ち切りはない（2026-11）。Free の Workers は 10 ms で、100〜150 KB の HTML の解析で超えるかどうかは、デプロイして初めて分かる（ローカルでは測れない）。
 
 - 兆候: `crawl_runs.error` に空でない値が出る、`wrangler tail` に `Exceeded CPU` 系のエラーが出る、Queue が再試行を繰り返す
-- 対応の選択肢: ①解析を軽くする（抽出前に対象の範囲だけ切り出す）、②会場ごとに呼び出しを分ける、③ Workers Paid（月 5 ドル〜）にする。③ は課金の設定なので、Ken が判断する
+- 対応の選択肢: ①解析を軽くする（抽出前に対象の範囲だけ切り出す）、②会場ごとに呼び出しを分ける、③ Workers Paid（月 5 ドル〜）にする。Free で動かす場合の選択肢で、③ は課金の設定なので Ken が判断する
 
 ## 止める・戻す
 
